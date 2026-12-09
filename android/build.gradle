@@ -34,4 +34,22 @@ android {
     defaultConfig {
         minSdkVersion 16
     }
+
+    testOptions {
+        unitTests {
+            // android.jar methods return defaults instead of throwing "Stub!".
+            returnDefaultValues = true
+            all {
+                testLogging {
+                    events "passed", "skipped", "failed"
+                    exceptionFormat "full"
+                }
+            }
+        }
+    }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.mockito:mockito-core:5.8.0'
 }

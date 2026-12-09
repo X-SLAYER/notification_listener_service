@@ -74,6 +74,7 @@ public class NotificationListenerServicePlugin implements FlutterPlugin, Activit
             final Action action = ActionCache.cachedNotifications.get(notificationId);
             if (action == null) {
                 result.error("Notification", "Can't find this cached notification", null);
+                return;
             }
             try {
                 action.sendReply(context, message);
