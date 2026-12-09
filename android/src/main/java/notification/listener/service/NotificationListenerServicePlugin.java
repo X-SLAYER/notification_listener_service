@@ -4,6 +4,7 @@ import static notification.listener.service.NotificationUtils.isPermissionGrante
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.Application;
 import android.app.PendingIntent;
 import android.content.ComponentName;
 import android.content.Context;
@@ -11,6 +12,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
@@ -28,14 +30,13 @@ import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler;
 import io.flutter.plugin.common.MethodChannel.Result;
-import io.flutter.plugin.common.PluginRegistry;
 import notification.listener.service.models.Action;
 import notification.listener.service.models.ActionCache;
 
 import java.util.List;
 import java.util.Map;
 
-public class NotificationListenerServicePlugin implements FlutterPlugin, ActivityAware, MethodCallHandler, PluginRegistry.ActivityResultListener, EventChannel.StreamHandler {
+public class NotificationListenerServicePlugin implements FlutterPlugin, ActivityAware, MethodCallHandler, EventChannel.StreamHandler, Application.ActivityLifecycleCallbacks {
 
     private static final String CHANNEL_TAG = "x-slayer/notifications_channel";
     private static final String EVENT_TAG = "x-slayer/notifications_event";
@@ -46,8 +47,10 @@ public class NotificationListenerServicePlugin implements FlutterPlugin, Activit
     private Context context;
     private Activity mActivity;
 
-    private Result pendingResult;
-    final int REQUEST_CODE_FOR_NOTIFICATIONS = 1199;
+    // Result of an in-flight requestPermission call, completed when the user returns
+    // from the settings screen (i.e. when the host activity resumes).
+    private Result pendingPermissionResult;
+    private boolean awaitingSettingsReturn = false;
 
     @Override
     public void onAttachedToEngine(@NonNull FlutterPluginBinding flutterPluginBinding) {
@@ -60,17 +63,10 @@ public class NotificationListenerServicePlugin implements FlutterPlugin, Activit
 
     @Override
     public void onMethodCall(@NonNull MethodCall call, @NonNull Result result) {
-        pendingResult = result;
         if (call.method.equals("isPermissionGranted")) {
             result.success(isPermissionGranted(context));
         } else if (call.method.equals("requestPermission")) {
-            Intent intent = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
-            try {
-                mActivity.startActivityForResult(intent, REQUEST_CODE_FOR_NOTIFICATIONS);
-            } catch (ActivityNotFoundException e) {
-                Log.e("NotificationPlugin", "ActivityNotFoundException: " + e.getMessage());
-                result.error("ACTIVITY_NOT_FOUND", "No activity found to handle notification listener settings", null);
-            }
+            requestPermission(result);
         } else if (call.method.equals("sendReply")) {
             final String message = call.argument("message");
             final int notificationId = call.argument("notificationId");
@@ -139,6 +135,39 @@ public class NotificationListenerServicePlugin implements FlutterPlugin, Activit
         }
     }
 
+    private void requestPermission(@NonNull Result result) {
+        if (isPermissionGranted(context)) {
+            result.success(true);
+            return;
+        }
+        if (mActivity == null) {
+            result.error("NO_ACTIVITY", "requestPermission requires a foreground activity", null);
+            return;
+        }
+
+        completePendingPermissionResult();
+
+        Intent intent = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
+        try {
+            pendingPermissionResult = result;
+            awaitingSettingsReturn = false;
+            mActivity.startActivity(intent);
+        } catch (ActivityNotFoundException e) {
+            pendingPermissionResult = null;
+            Log.e("NotificationPlugin", "ActivityNotFoundException: " + e.getMessage());
+            result.error("ACTIVITY_NOT_FOUND", "No activity found to handle notification listener settings", null);
+        }
+    }
+
+    private void completePendingPermissionResult() {
+        if (pendingPermissionResult != null) {
+            Result r = pendingPermissionResult;
+            pendingPermissionResult = null;
+            awaitingSettingsReturn = false;
+            r.success(isPermissionGranted(context));
+        }
+    }
+
     @Override
     public void onDetachedFromEngine(@NonNull FlutterPluginBinding binding) {
         channel.setMethodCallHandler(null);
@@ -148,7 +177,7 @@ public class NotificationListenerServicePlugin implements FlutterPlugin, Activit
     @Override
     public void onAttachedToActivity(@NonNull ActivityPluginBinding binding) {
         this.mActivity = binding.getActivity();
-        binding.addActivityResultListener(this);
+        mActivity.getApplication().registerActivityLifecycleCallbacks(this);
     }
 
     @Override
@@ -163,8 +192,42 @@ public class NotificationListenerServicePlugin implements FlutterPlugin, Activit
 
     @Override
     public void onDetachedFromActivity() {
+        if (mActivity != null) {
+            mActivity.getApplication().unregisterActivityLifecycleCallbacks(this);
+        }
         this.mActivity = null;
     }
+
+    // --- Application.ActivityLifecycleCallbacks: detect the return from settings ---
+
+    @Override
+    public void onActivityPaused(@NonNull Activity activity) {
+        if (activity == mActivity && pendingPermissionResult != null) {
+            awaitingSettingsReturn = true;
+        }
+    }
+
+    @Override
+    public void onActivityResumed(@NonNull Activity activity) {
+        if (activity == mActivity && awaitingSettingsReturn) {
+            completePendingPermissionResult();
+        }
+    }
+
+    @Override
+    public void onActivityCreated(@NonNull Activity activity, Bundle savedInstanceState) {}
+
+    @Override
+    public void onActivityStarted(@NonNull Activity activity) {}
+
+    @Override
+    public void onActivityStopped(@NonNull Activity activity) {}
+
+    @Override
+    public void onActivitySaveInstanceState(@NonNull Activity activity, @NonNull Bundle outState) {}
+
+    @Override
+    public void onActivityDestroyed(@NonNull Activity activity) {}
     @SuppressLint("WrongConstant")
     @Override
     public void onListen(Object arguments, EventChannel.EventSink events) {
@@ -185,20 +248,5 @@ public class NotificationListenerServicePlugin implements FlutterPlugin, Activit
     public void onCancel(Object arguments) {
         context.unregisterReceiver(notificationReceiver);
         notificationReceiver = null;
-    }
-
-    @Override
-    public boolean onActivityResult(int requestCode, int resultCode, Intent data) {
-        if (requestCode == REQUEST_CODE_FOR_NOTIFICATIONS) {
-            if (resultCode == Activity.RESULT_OK) {
-                pendingResult.success(true);
-            } else if (resultCode == Activity.RESULT_CANCELED) {
-                pendingResult.success(isPermissionGranted(context));
-            } else {
-                pendingResult.success(false);
-            }
-            return true;
-        }
-        return false;
     }
 }
